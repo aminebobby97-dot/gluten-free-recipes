@@ -9,6 +9,7 @@ import { repairHint, sameIngredient } from "@/lib/recipes/dietary-repair";
 import { getPublishReadiness } from "@/lib/recipes/validation";
 import { compareAllergens, undeclaredOptionalAllergens } from "./allergens";
 import { checkConsistency } from "./consistency";
+import { describeSchemaIssues } from "./draft-format";
 import { keywordSimilarity } from "./keywords";
 import { generatedRecipeSchema, type CategoryOption, type GeneratedRecipe, type Issue, type KeywordRow } from "./types";
 
@@ -17,14 +18,15 @@ export interface ParsedGeneration {
   issues: Issue[];
 }
 
-/** Parses the writer's raw output. Schema errors block. */
-export function parseGeneratedRecipe(raw: unknown): ParsedGeneration {
+/**
+ * Parses the writer's raw output. Schema errors block, and each one names the
+ * exact field ("ingredients[3].name"), the rule it broke and what the reply
+ * contained, so the job log and the repair prompt can say precisely what to fix.
+ */
+export function parseGeneratedRecipe(raw: unknown, categories: CategoryOption[] = []): ParsedGeneration {
   const parsed = generatedRecipeSchema.safeParse(raw);
   if (parsed.success) return { recipe: parsed.data, issues: [] };
-  return {
-    recipe: null,
-    issues: parsed.error.issues.map((i) => ({ severity: "blocking", source: "schema", field: i.path.join(".") || "recipe", message: i.message })),
-  };
+  return { recipe: null, issues: describeSchemaIssues(parsed.error, raw, categories) };
 }
 
 export function validateGeneratedRecipe(recipe: GeneratedRecipe, keyword: KeywordRow, categories: CategoryOption[]): Issue[] {
