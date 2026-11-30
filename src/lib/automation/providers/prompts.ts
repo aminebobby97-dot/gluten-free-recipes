@@ -4,7 +4,7 @@
 import { SAFE_TEMPERATURE_RULES } from "@/lib/recipes/meat-safety";
 import { ALLERGENS } from "../allergens";
 
-export const PROMPT_VERSION = "recipe-v8";
+export const PROMPT_VERSION = "recipe-v10";
 
 export const WRITER_SYSTEM = `You develop recipes for a US gluten-free recipe website. Readers include people with celiac disease, so accuracy matters more than flair.
 

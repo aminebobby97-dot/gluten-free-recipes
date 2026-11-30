@@ -24,6 +24,7 @@ import { replenishKeywords, type ReplenishOutcome } from "./replenish";
 import { checkBudget, logEvent, markAttempt, recordAttempt, spentToday, type AttemptKind } from "./log";
 import { AiCallError, type AiProviders, type AiResult, type AiStep, type CategoryOption, type GeneratedRecipe, type ImageStore, type Issue, type KeywordRow, type Photo, type ReviewVerdict, type SiteRefresher } from "./types";
 import { blocking, parseGeneratedRecipe, validateGeneratedRecipe } from "./validate";
+import { recoverDraftFormat, summarizeIssues, type DraftRecoveryContext } from "./draft-format";
 import { applyWordingFixes } from "./wording";
 import { repairGlutenRemovalClaims } from "@/lib/recipes/cookware";
 import { repairMinorDietaryIssues } from "@/lib/recipes/dietary-repair";
@@ -270,7 +271,7 @@ export async function runDailyRecipe(opts: PipelineOptions): Promise<PipelineRes
     await logEvent(db, jobId, "generate_recipe", "info", blockers.length || !parsed ? "The corrected draft failed its checks." : "The corrected draft passed every check.", { issues });
     if (!parsed || blockers.length > 0) {
       await saveCheckpoint({ corrected_draft_rejected_at: new Date().toISOString() });
-      throw new PipelineError(`The corrected draft failed ${blockers.length} check(s): ${blockers.slice(0, 5).map((b) => b.message).join(" ")}`, blockers);
+      throw new PipelineError(`The corrected draft failed ${blockers.length} check(s): ${summarizeIssues(blockers)}`, blockers);
     }
     await saveCheckpoint({ recipe: parsed });
     return parsed;
@@ -278,23 +279,26 @@ export async function runDailyRecipe(opts: PipelineOptions): Promise<PipelineRes
 
   // Decides whether another AI repair round is worth it. Never more than
   // MAX_REPAIR_ROUNDS, so a recipe can never loop. After the first repair,
-  // another round needs: a different set of problems than last time (the
-  // repairer made progress and is not stuck), no near-duplicate problem (that
-  // needs a different dish, not a repair), and enough budget left today for the
-  // repair, its review and at least one photo.
+  // another round needs: a readable draft to repair (the reply itself, or the
+  // draft the last repair was given when its reply could not be read), a
+  // different set of problems than last time (the repairer made progress and is
+  // not stuck), no near-duplicate problem (that needs a different dish, not a
+  // repair), and enough budget left today for the repair, its review and at
+  // least one photo.
   const shouldRepairAgain = async (ctx: {
     round: number;
     blockers: Issue[];
     previous: Issue[] | null;
-    parsed: GeneratedRecipe | null;
+    /** The draft the next repair would fix: this reply if readable, else the draft the last repair was given. */
+    draft: GeneratedRecipe | null;
     input: { keyword: KeywordRow; categories: CategoryOption[]; existingTitles: string[] };
   }): Promise<{ ok: boolean; reason?: string }> => {
     if (ctx.round >= MAX_REPAIR_ROUNDS) return { ok: false, reason: `No repair rounds left (limit ${MAX_REPAIR_ROUNDS}).` };
     if (ctx.round === 0) return { ok: true };
-    if (!ctx.parsed) return { ok: false, reason: "The repaired draft could not be read." };
+    if (!ctx.draft) return { ok: false, reason: "The AI reply could not be read, and there is no earlier readable draft to repair." };
     if (ctx.blockers.some((b) => b.source === "duplicate")) return { ok: false, reason: "The recipe is too close to an existing one; a repair cannot fix that." };
     if (ctx.previous && sameProblems(ctx.previous, ctx.blockers)) return { ok: false, reason: "The last repair left exactly the same problems, so another round was not tried." };
-    const recipe = ctx.parsed;
+    const recipe = ctx.draft;
     const needed =
       providers.repairer.estimateUsd({ ...ctx.input, draft: recipe, issues: ctx.blockers }) +
       providers.reviewer.estimateUsd(recipe) +
@@ -361,12 +365,39 @@ export async function runDailyRecipe(opts: PipelineOptions): Promise<PipelineRes
       if (cp.recipe) return cp.recipe;
       if (cp.corrected_draft) return checkCorrectedDraft(keyword, categories);
       const input = { keyword, categories, existingTitles };
-      let { result, attemptId } = await callAi("recipe", providers.writer, input, 1);
+      // One AI reply: its raw output, or the reason a billed repair reply was unusable.
+      type Reply = { raw: unknown; attemptId: string } | { unusable: string };
+      const ask = async (kind: "recipe" | "repair", attempt: number, draft?: GeneratedRecipe, issues?: Issue[]): Promise<Reply> => {
+        try {
+          const { result, attemptId } =
+            kind === "repair" && draft ? await callAi("repair", providers.repairer, { ...input, draft, issues: issues ?? [] }, attempt) : await callAi("recipe", providers.writer, input, attempt);
+          return { raw: result.output, attemptId };
+        } catch (err) {
+          // A repair reply that was billed but cut off, not JSON, the wrong shape
+          // or declined is treated like an unreadable draft: within the round and
+          // budget limits below, the same draft is sent to the repairer again.
+          // Anything else (budget, network) still stops the run.
+          if (kind === "repair" && err instanceof AiCallError) return { unusable: err.message };
+          throw err;
+        }
+      };
+
+      let reply = await ask("recipe", 1);
       let previous: Issue[] | null = null;
+      // The readable draft the last repair was asked to fix, and the problems it was asked to fix in it.
+      let repairedFrom: GeneratedRecipe | null = null;
+      let asked: Issue[] = [];
       for (let round = 0; ; round++) {
-        const { recipe: parsed, issues } = await evaluate(db, result.output, keyword, categories, settings, (r) => callAi("review", providers.reviewer, r, round + 1));
+        let parsed: GeneratedRecipe | null = null;
+        let issues: Issue[];
+        if ("unusable" in reply) {
+          issues = [{ severity: "blocking", source: "schema", field: "recipe", message: `The repair reply could not be used: ${reply.unusable}` }];
+        } else {
+          const repairOf = repairedFrom ? { previous: repairedFrom, targetFields: asked.map((i) => i.field) } : undefined;
+          ({ recipe: parsed, issues } = await evaluate(db, reply.raw, keyword, categories, settings, (r) => callAi("review", providers.reviewer, r, round + 1), repairOf));
+          await markAttempt(db, reply.attemptId, parsed && blocking(issues).length === 0 ? "succeeded" : "rejected", issues);
+        }
         const blockers = blocking(issues);
-        await markAttempt(db, attemptId, blockers.length ? "rejected" : "succeeded", issues);
         const fixedInCode = issues.filter((i) => i.severity === "warning" && i.message.startsWith("Fixed automatically"));
         if (fixedInCode.length > 0) {
           await logEvent(db, jobId, "generate_recipe", "info", `Corrected ${fixedInCode.length} minor problem(s) in code; every check ran again on the corrected recipe.`, { fixes: fixedInCode });
@@ -375,18 +406,33 @@ export async function runDailyRecipe(opts: PipelineOptions): Promise<PipelineRes
           await saveCheckpoint({ recipe: parsed });
           return parsed;
         }
-        const next = await shouldRepairAgain({ round, blockers, previous, parsed, input });
+        if (!parsed) {
+          const whose = round === 0 ? "The writer's draft" : repairedFrom ? `The reply from repair round ${round}` : `The writer's draft (try ${round + 1})`;
+          await logEvent(db, jobId, "generate_recipe", "info", `${whose} could not be read: ${summarizeIssues(blockers)}`, { issues: blockers });
+        }
+        // An unreadable repair reply: repair the same readable draft again.
+        const draft = parsed ?? repairedFrom;
+        const next = await shouldRepairAgain({ round, blockers, previous, draft, input });
         if (!next.ok) {
           const rounds = round === 0 ? "" : ` after ${round} repair round(s)`;
-          throw new PipelineError(`The recipe failed ${blockers.length} check(s)${rounds}: ${blockers.slice(0, 5).map((b) => b.message).join(" ")}${next.reason ? ` ${next.reason}` : ""}`, blockers);
+          throw new PipelineError(`The recipe failed ${blockers.length} check(s)${rounds}: ${summarizeIssues(blockers)}${next.reason ? ` ${next.reason}` : ""}`, blockers);
         }
         if (round > 0) {
-          await logEvent(db, jobId, "generate_recipe", "info", `Repair round ${round + 1} of ${MAX_REPAIR_ROUNDS}: the last repair fixed some problems but left ${blockers.length} other fixable problem(s).`, { issues: blockers });
+          const why = parsed
+            ? `the last repair fixed some problems but left ${blockers.length} other fixable problem(s).`
+            : "the last repair reply could not be read, so the same draft is sent again with the exact field errors.";
+          await logEvent(db, jobId, "generate_recipe", "info", `Repair round ${round + 1} of ${MAX_REPAIR_ROUNDS}: ${why}`, { issues: blockers });
         }
         previous = blockers;
-        ({ result, attemptId } = parsed
-          ? await callAi("repair", providers.repairer, { ...input, draft: parsed, issues: blockers }, round + 2)
-          : await callAi("recipe", providers.writer, input, round + 2));
+        let replyErrors: Issue[] = [];
+        if (parsed) {
+          repairedFrom = parsed;
+          asked = blockers;
+        } else if (repairedFrom) {
+          // Same draft, same problems to fix, plus exactly what was wrong with the last reply.
+          replyErrors = blockers.map((b): Issue => ({ ...b, message: `Your last reply could not be used. ${b.message}` }));
+        }
+        reply = draft ? await ask("repair", round + 2, draft, [...asked, ...replyErrors]) : await ask("recipe", round + 2);
       }
     });
 
@@ -596,14 +642,20 @@ async function evaluate(
   categories: CategoryOption[],
   settings: AutomationSettings,
   review: (recipe: GeneratedRecipe) => Promise<{ result: AiResult<ReviewVerdict> }>,
+  /** For a repair's reply: the draft it was asked to fix and the fields it was asked to change. */
+  repairOf?: Pick<DraftRecoveryContext, "previous" | "targetFields">,
 ): Promise<{ recipe: GeneratedRecipe | null; issues: Issue[] }> {
-  const parsed = parseGeneratedRecipe(raw);
-  if (!parsed.recipe) return parsed;
+  // Safe formatting fixes first (never ingredients, amounts or steps), then the schema check.
+  const formatted = recoverDraftFormat(raw, { categories, keyword, ...repairOf });
+  const formatFixes = formatted.fixes.map((f): Issue => ({ severity: "warning", source: "schema", field: f.field, message: `Fixed automatically: ${f.from} -> ${f.to}. ${f.reason}` }));
+  const parsed = parseGeneratedRecipe(formatted.draft, categories);
+  if (!parsed.recipe) return { recipe: null, issues: [...formatFixes, ...parsed.issues] };
   const cleaned = repairGlutenRemovalClaims(parsed.recipe);
   const dietary = repairMinorDietaryIssues(cleaned.recipe);
   const meat = repairMeatTemperatures(dietary.recipe);
   let recipe = meat.recipe;
   const autoFixed: Issue[] = [
+    ...formatFixes,
     ...cleaned.repairs.map((r): Issue => ({
       severity: "warning",
       source: "cookware",

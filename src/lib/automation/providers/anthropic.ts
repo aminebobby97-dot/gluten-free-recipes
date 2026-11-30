@@ -250,6 +250,8 @@ function repairPrompt(input: RepairInput): string {
     "Before you answer, read every field of your corrected recipe once more and make sure no prohibited ingredient is left, the new ingredient is named the same way in every section, and every substitution's \"original\" is an ingredient in your list.",
     "If an issue is about a safe internal temperature, use exactly the temperature the issue gives for that meat (poultry, including turkey or chicken sausage, 165°F (74°C); ground beef or lamb 160°F (71°C)). Write it in the step that cooks the meat and change every tip, FAQ answer and substitution that mentions a temperature for that meat to the same number. Name the meat in the ingredient list and the steps. Never lower a temperature.",
     "If an issue is about cookware, keep the step simple (\"Heat a clean skillet over medium heat.\") and never say that heat, preheating or wiping removes gluten. Do not add new cookware warnings.",
+    `Return every field of the recipe format, filled in. Keep "category_slug" exactly "${input.draft.category_slug}" unless an issue is about the category; it must always be one of the slugs listed above. Never leave a text field, ingredient name, step, tip, FAQ or substitution empty.`,
+    "Each issue names the exact field (for example ingredients[3].name), the rule it broke and what was found. An issue that starts with \"Your last reply could not be used\" is about the format of your previous answer, not the recipe: fix that field and keep the rest of your corrections.",
     "",
     "Issues:",
     ...input.issues.map((i) => `- [${i.severity}] ${i.field}: ${i.message}${i.hint ? ` Suggested fix: ${i.hint}` : ""}`),
